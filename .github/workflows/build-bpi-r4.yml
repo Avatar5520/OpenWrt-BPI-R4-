@@ -52,7 +52,7 @@ jobs:
         run: |
           cp -v $CONFIG_FILE openwrt/.config
 
-      - name: Prepare Kernel and Inject ETU SFP 2.5G Quirk
+      - name: Prepare Kernel and Inject Generic 2.5G Optical SFP Quirk
         working-directory: openwrt
         run: |
           make defconfig
@@ -62,15 +62,55 @@ jobs:
           python3 -c '
           with open("'"$SFP_FILE"'", "r") as f:
               content = f.read()
-          target = "static const struct sfp_quirk sfp_quirks[] = {"
-          patch = target + "\n\t// ETU-LINK ES8524-3LCD03 2.5G SFP Whitelist\n\tSFP_QUIRK_S(\"ETU\", \"ES8524-3LCD03\", sfp_quirk_2500basex),\n"
-          assert target in content, "Target anchor not found in sfp.c!"
-          content = content.replace(target, patch, 1)
+
+          # 1. 使用標準宏 SFP_QUIRK_S 定義通用 2.5G 光口 Quirk（對應 .support 欄位）
+          target_array = "static const struct sfp_quirk sfp_quirks[] = {"
+          generic_quirk_def = """static const struct sfp_quirk sfp_quirk_generic_2500_optical =
+          \tSFP_QUIRK_S(NULL, NULL, sfp_quirk_2500basex);
+
+          static const struct sfp_quirk sfp_quirks[] = {"""
+
+          assert target_array in content, "Target sfp_quirks array not found!"
+          content = content.replace(target_array, generic_quirk_def, 1)
+
+          # 2. 精準匹配 Linux 6.12 嘅 sfp_lookup_quirk 函數（注意變數名係 id->base.vendor_pn 同 vs/ps）
+          target_lookup = """\tfor (i = 0, q = sfp_quirks; i < ARRAY_SIZE(sfp_quirks); i++, q++)
+          \t\tif (sfp_match(q->vendor, id->base.vendor_name, vs) &&
+          \t\t    sfp_match(q->part, id->base.vendor_pn, ps))
+          \t\t\treturn q;
+
+          \treturn NULL;"""
+
+          patched_lookup = """\tfor (i = 0, q = sfp_quirks; i < ARRAY_SIZE(sfp_quirks); i++, q++)
+          \t\tif (sfp_match(q->vendor, id->base.vendor_name, vs) &&
+          \t\t    sfp_match(q->part, id->base.vendor_pn, ps))
+          \t\t\treturn q;
+
+          \t/* 排除未收錄的冷門 GPON/EPON/ONU 貓棒（使用 strnstr 防止 16 byte 無結尾字串越界） */
+          \tif (strnstr(id->base.vendor_pn, "GPON", 16) ||
+          \t    strnstr(id->base.vendor_pn, "EPON", 16) ||
+          \t    strnstr(id->base.vendor_pn, "PON", 16) ||
+          \t    strnstr(id->base.vendor_pn, "ONU", 16))
+          \t\treturn NULL;
+
+          \t/* 嚴格限制只處理光口：0x07 = LC 接口, 0x01 = SC 接口（RJ45 電口 0x22 會直接跳過） */
+          \tif (id->base.connector == 0x07 || id->base.connector == 0x01) {
+          \t\tif (strnstr(id->base.vendor_pn, "2.5G", 16) ||
+          \t\t    strnstr(id->base.vendor_pn, "2500", 16) ||
+          \t\t    (id->base.br_nominal >= 25 && id->base.br_nominal <= 32))
+          \t\t\treturn &sfp_quirk_generic_2500_optical;
+          \t}
+
+          \treturn NULL;"""
+
+          assert target_lookup in content, "Target sfp_lookup_quirk not found!"
+          content = content.replace(target_lookup, patched_lookup, 1)
+
           with open("'"$SFP_FILE"'", "w") as f:
               f.write(content)
           '
-          echo "=== Verifying Injected Quirk in sfp.c ==="
-          grep -A 5 "sfp_quirks\[\]" "$SFP_FILE"
+          echo "=== Verifying Injected Generic 2.5G Optical Logic ==="
+          grep -C 20 "sfp_quirk_generic_2500_optical" "$SFP_FILE"
           echo "=== Building Toolchain & Verifying Kernel sfp.o ==="
           make tools/install -j$(nproc)
           make toolchain/install -j$(nproc)
